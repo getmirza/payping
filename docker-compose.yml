@@ -1,0 +1,45 @@
+services:
+  payping:
+    build: .
+    container_name: mirza-payping-1
+    restart: unless-stopped
+    init: true
+    env_file:
+      - .env
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - payping-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/payping/v1/ready', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - traefik-net
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=traefik-net"
+      - "traefik.http.services.payping.loadbalancer.server.port=8000"
+      - "traefik.http.routers.payping.entrypoints=web"
+      - "traefik.http.routers.payping.rule=Host(`getmirza.ir`) && PathPrefix(`/api/payping/`)"
+      - "traefik.http.routers.payping.middlewares=force-https"
+      - "traefik.http.routers.payping.priority=100"
+      - "traefik.http.routers.payping-secure.entrypoints=websecure"
+      - "traefik.http.routers.payping-secure.rule=Host(`getmirza.ir`) && PathPrefix(`/api/payping/`)"
+      - "traefik.http.routers.payping-secure.priority=100"
+      - "traefik.http.routers.payping-secure.tls=true"
+      - "traefik.http.routers.payping-secure.tls.certresolver=letsencrypt"
+
+networks:
+  traefik-net:
+    external: true
+
+volumes:
+  payping-data:
