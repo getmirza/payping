@@ -204,7 +204,11 @@ def start_payment(payment_id: str) -> RedirectResponse:
     return RedirectResponse(row["payment_url"], status_code=status.HTTP_303_SEE_OTHER)
 
 
-@app.api_route(f"{API_PREFIX}/payments/{{payment_id}}/callback", methods=["GET", "POST"])
+@app.api_route(
+    f"{API_PREFIX}/payments/{{payment_id}}/callback",
+    methods=["GET", "POST"],
+    response_model=None,
+)
 async def payment_callback(payment_id: str, request: Request) -> RedirectResponse | JSONResponse:
     with connection() as db:
         row = db.execute("SELECT * FROM payments WHERE id = ?", (payment_id,)).fetchone()
