@@ -8,6 +8,7 @@ import sqlite3
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from importlib.metadata import version as package_version
 from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -15,7 +16,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse, RedirectResponse
-from pydantic import AnyHttpUrl, BaseModel, Field
+from pydantic import AnyHttpUrl, BaseModel, Field, ValidationError
 
 API_PREFIX = "/api/payping/v1"
 
@@ -33,7 +34,7 @@ class Settings(BaseModel):
 
 
 settings = Settings()
-app = FastAPI(title="Mirza PayPing provider", version="1.0.0")
+app = FastAPI(title="Mirza PayPing Payment Provider", version=package_version("mirza-payping-ipg"), docs_url=f"{API_PREFIX}/docs", openapi_url=f"{API_PREFIX}/openapi.json")
 
 
 class PaymentInput(BaseModel):
@@ -43,6 +44,10 @@ class PaymentInput(BaseModel):
     payer_identity: str | None = Field(default=None, max_length=200)
     payer_name: str | None = Field(default=None, max_length=200)
     idempotency_key: str | None = Field(default=None, min_length=8, max_length=255)
+
+
+class PaymentVerification(BaseModel):
+    amount: int = Field(gt=0)
 
 
 def database() -> sqlite3.Connection:
@@ -97,6 +102,7 @@ def require_provider_configuration() -> None:
 def payment_response(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"],
+        "uid": row["id"],
         "provider": "payping",
         "amount": row["amount"],
         "status": row["status"],
@@ -123,15 +129,20 @@ def provider_value(payload: dict[str, Any], name: str) -> Any:
 
 
 @app.get(f"{API_PREFIX}/health")
-@app.get(f"{API_PREFIX}/ready")
 def health() -> dict[str, str]:
     return {"status": "up", "provider": "payping"}
+
+
+@app.get(f"{API_PREFIX}/ready")
+def ready() -> dict[str, str]:
+    require_provider_configuration()
+    return {"status": "ready", "provider": "payping"}
 
 
 @app.post(f"{API_PREFIX}/payments", status_code=status.HTTP_201_CREATED)
 async def create_payment(
     payload: PaymentInput,
-    x_idempotency_key: str | None = Header(default=None),
+    x_idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     _: None = Depends(require_service_key),
 ) -> dict[str, Any]:
     require_provider_configuration()
@@ -214,14 +225,20 @@ async def payment_callback(payment_id: str, request: Request) -> RedirectRespons
         row = db.execute("SELECT * FROM payments WHERE id = ?", (payment_id,)).fetchone()
     if not row:
         return JSONResponse({"detail": "payment not found"}, status_code=status.HTTP_404_NOT_FOUND)
-    if row["status"] == "SUCCEEDED":
-        return RedirectResponse(append_result_url(row["callback_url"], payment_id, "succeeded"), status_code=303)
+    if row["status"] == "SUCCESS":
+        return RedirectResponse(append_result_url(row["callback_url"], payment_id, "success"), status_code=303)
 
     form = await request.form() if request.method == "POST" else request.query_params
     provider_status = str(form.get("status", "0"))
     payment_code = str(form.get("paymentCode", ""))
+    client_ref_id = str(form.get("clientRefId", ""))
     payment_ref_id = form.get("paymentRefId")
-    if provider_status != "1" or payment_code != row["provider_payment_code"] or payment_ref_id is None:
+    if (
+        provider_status != "1"
+        or payment_code != row["provider_payment_code"]
+        or payment_ref_id is None
+        or (client_ref_id and client_ref_id != payment_id)
+    ):
         with connection() as db:
             db.execute("UPDATE payments SET status = 'FAILED', updated_at = ? WHERE id = ?", (utcnow(), payment_id))
         return RedirectResponse(append_result_url(row["callback_url"], payment_id, "failed"), status_code=303)
@@ -242,12 +259,16 @@ async def payment_callback(payment_id: str, request: Request) -> RedirectRespons
     except (ValueError, httpx.HTTPError):
         return JSONResponse({"status": "verification_failed", "payment_id": payment_id}, status_code=502)
 
-    if provider_value(verified, "amount") != row["amount"] or provider_value(verified, "clientRefId") != payment_id:
+    try:
+        verified_amount = PaymentVerification.model_validate(verified).amount
+    except ValidationError:
+        return JSONResponse({"status": "verification_mismatch", "payment_id": payment_id}, status_code=502)
+    if verified_amount != row["amount"]:
         return JSONResponse({"status": "verification_mismatch", "payment_id": payment_id}, status_code=502)
 
     with connection() as db:
         db.execute(
-            "UPDATE payments SET status = 'SUCCEEDED', provider_reference = ?, verified_at = ?, updated_at = ? WHERE id = ?",
+            "UPDATE payments SET status = 'SUCCESS', provider_reference = ?, verified_at = ?, updated_at = ? WHERE id = ?",
             (str(reference), utcnow(), utcnow(), payment_id),
         )
-    return RedirectResponse(append_result_url(row["callback_url"], payment_id, "succeeded"), status_code=303)
+    return RedirectResponse(append_result_url(row["callback_url"], payment_id, "success"), status_code=303)
