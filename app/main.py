@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import secrets
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -14,7 +13,7 @@ from typing import Any, Iterator
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi import FastAPI, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import AnyHttpUrl, BaseModel, Field, ValidationError
 
@@ -29,7 +28,6 @@ class Settings(BaseModel):
     public_base_url: str = os.getenv("PUBLIC_BASE_URL", "https://getmirza.ir").rstrip("/")
     access_token: str = os.getenv("PAYPING_ACCESS_TOKEN", "")
     api_base_url: str = os.getenv("PAYPING_API_BASE_URL", "https://api.payping.ir").rstrip("/")
-    service_api_key: str = os.getenv("PAYPING_SERVICE_API_KEY", "")
     database_path: str = os.getenv("PAYPING_DB", "/data/payping.sqlite3")
 
 
@@ -87,13 +85,6 @@ def connection() -> Iterator[sqlite3.Connection]:
         db.close()
 
 
-def require_service_key(x_api_key: str | None = Header(default=None)) -> None:
-    if not settings.service_api_key:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="provider disabled")
-    if not x_api_key or not secrets.compare_digest(x_api_key, settings.service_api_key):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid provider credentials")
-
-
 def require_provider_configuration() -> None:
     if not settings.access_token:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="provider not configured")
@@ -143,7 +134,6 @@ def ready() -> dict[str, str]:
 async def create_payment(
     payload: PaymentInput,
     x_idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    _: None = Depends(require_service_key),
 ) -> dict[str, Any]:
     require_provider_configuration()
     idempotency_key = x_idempotency_key or payload.idempotency_key
@@ -196,7 +186,7 @@ async def create_payment(
 
 
 @app.get(f"{API_PREFIX}/payments/{{payment_id}}")
-def get_payment(payment_id: str, _: None = Depends(require_service_key)) -> dict[str, Any]:
+def get_payment(payment_id: str) -> dict[str, Any]:
     with connection() as db:
         row = db.execute("SELECT * FROM payments WHERE id = ?", (payment_id,)).fetchone()
     if not row:

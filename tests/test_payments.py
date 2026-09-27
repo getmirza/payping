@@ -27,7 +27,6 @@ def test_payment_creation_callback_and_status_use_shop_contract(
 
     real_async_client = httpx.AsyncClient
     monkeypatch.setattr(main.settings, "access_token", "provider-token")
-    monkeypatch.setattr(main.settings, "service_api_key", "service-key")
     monkeypatch.setattr(main.settings, "database_path", str(tmp_path / "payments.sqlite3"))
     monkeypatch.setattr(
         main.httpx,
@@ -38,7 +37,7 @@ def test_payment_creation_callback_and_status_use_shop_contract(
 
     created = client.post(
         "/api/payping/v1/payments",
-        headers={"X-API-Key": "service-key", "Idempotency-Key": "order-2026-09-27"},
+        headers={"Idempotency-Key": "order-2026-09-27"},
         json={"amount": 1250, "callback_url": "https://merchant.example/paid"},
     )
     assert created.status_code == 201, created.text
@@ -49,7 +48,6 @@ def test_payment_creation_callback_and_status_use_shop_contract(
     )
     status = client.get(
         f"/api/payping/v1/payments/{payment_id}",
-        headers={"X-API-Key": "service-key"},
     )
 
     assert callback.status_code == 303

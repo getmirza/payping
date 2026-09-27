@@ -7,22 +7,24 @@ PayPing's implementation behind the stable public path:
 
 ## Contract
 
-- `POST /payments` — create a payment; requires `X-API-Key` and
-  `Idempotency-Key`.
-- `GET /payments/{id}` — read payment state; requires `X-API-Key`.
+- `POST /payments` — create a payment from Shop after it validates the
+  `create:finance/ipg/payment` scope. Requires `Idempotency-Key`.
+- `GET /payments/{id}` — internal payment status lookup from Shop.
 - `GET /payments/{id}/start` — redirect the payer to PayPing.
 - `GET|POST /payments/{id}/callback` — PayPing return URL; verifies the
   payment before redirecting to the caller's callback URL.
 
 Amounts are in **toman**, matching PayPing v3. The service fails closed: no
-payment can be created until both `PAYPING_ACCESS_TOKEN` and
-`PAYPING_SERVICE_API_KEY` are configured in the untracked `.env` file.
+payment can be created until `PAYPING_ACCESS_TOKEN` is configured in the
+untracked `.env` file. Traefik exposes only the payer start route and provider
+callback; creation and status routes are not exposed through Traefik.
 
 ## Run
 
 ```bash
 cp .env.example .env
-docker compose up -d --build
+cd ..
+docker compose --profile commerce up -d --build payping
 ```
 
 The adapter persists its state in Docker volume `payping-data`. It never stores
