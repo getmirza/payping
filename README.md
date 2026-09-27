@@ -31,8 +31,7 @@ the PayPing access token in its database or exposes it through the API.
 ## Verification
 
 ```bash
-pip install -r requirements-dev.txt
-pytest -q
+uv run --extra dev pytest -q
 ```
 
 PayPing's current v3 flow is defined in its official OpenAPI specification:
