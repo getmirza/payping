@@ -1,6 +1,8 @@
-from fastapi.testclient import TestClient
+from dataclasses import replace
 
-from app.main import app
+from app.main import app, create_app
+from app.settings import settings
+from fastapi.testclient import TestClient
 
 
 def test_health_is_public_and_does_not_need_credentials() -> None:
@@ -11,9 +13,8 @@ def test_health_is_public_and_does_not_need_credentials() -> None:
 
 
 def test_readiness_requires_provider_credentials(monkeypatch) -> None:
-    from app import main
-
-    monkeypatch.setattr(main.settings, "access_token", "")
-    response = TestClient(main.app).get("/api/payping/v1/ready")
+    response = TestClient(create_app(replace(settings, access_token=""))).get(
+        "/api/payping/v1/ready"
+    )
 
     assert response.status_code == 503

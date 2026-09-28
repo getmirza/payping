@@ -27,8 +27,11 @@ cd ..
 docker compose --profile commerce up -d --build payping
 ```
 
-The adapter persists its state in Docker volume `payping-data`. It never stores
-the PayPing access token in its database or exposes it through the API.
+The adapter stores current payment state in its own MongoDB database,
+`mirza_payping`. On first startup, existing SQLite rows from `/data/payping.sqlite3`
+are imported without overwriting MongoDB records. The SQLite file remains mounted
+for rollback. The PayPing access token is never stored in MongoDB or returned by
+the API.
 
 ## Verification
 

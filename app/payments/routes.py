@@ -1,0 +1,119 @@
+from typing import Any
+
+from fastapi import APIRouter, Header, HTTPException, Request, status
+from fastapi.responses import JSONResponse, RedirectResponse
+from pymongo.errors import PyMongoError
+
+from app.payments.schemas import PaymentInput
+from app.payments.service import (
+    append_result_url,
+    create_payment,
+    response,
+    utcnow,
+    verify_callback,
+)
+from app.payments.store import PaymentStore
+from app.settings import Settings
+
+router = APIRouter()
+API_PREFIX = "/api/payping/v1"
+
+
+def store(request: Request) -> PaymentStore:
+    return request.app.state.payment_store
+
+
+def configuration(request: Request) -> Settings:
+    return request.app.state.settings
+
+
+@router.get(f"{API_PREFIX}/health")
+async def health() -> dict[str, str]:
+    return {"status": "up", "provider": "payping"}
+
+
+@router.get(f"{API_PREFIX}/ready")
+async def ready(request: Request) -> dict[str, str]:
+    if not configuration(request).access_token or not hasattr(
+        request.app.state, "mongo_client"
+    ):
+        raise HTTPException(status_code=503, detail="provider not configured")
+    try:
+        await request.app.state.mongo_client.admin.command("ping")
+    except PyMongoError as error:
+        raise HTTPException(
+            status_code=503, detail="payment storage unavailable"
+        ) from error
+    return {"status": "ready", "provider": "payping"}
+
+
+@router.post(f"{API_PREFIX}/payments", status_code=status.HTTP_201_CREATED)
+async def create(
+    payload: PaymentInput,
+    request: Request,
+    x_idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict[str, Any]:
+    settings = configuration(request)
+    if not settings.access_token:
+        raise HTTPException(status_code=503, detail="provider not configured")
+    idempotency_key = x_idempotency_key or payload.idempotency_key
+    if not idempotency_key:
+        raise HTTPException(status_code=400, detail="Idempotency-Key is required")
+    return response(
+        await create_payment(store(request), settings, payload, idempotency_key)
+    )
+
+
+@router.get(f"{API_PREFIX}/payments/{{payment_id}}")
+async def get_payment(payment_id: str, request: Request) -> dict[str, Any]:
+    payment = await store(request).get(payment_id)
+    if not payment:
+        raise HTTPException(status_code=404, detail="payment not found")
+    return response(payment)
+
+
+@router.get(f"{API_PREFIX}/payments/{{payment_id}}/start")
+async def start_payment(payment_id: str, request: Request) -> RedirectResponse:
+    payment = await store(request).get(payment_id)
+    if not payment:
+        raise HTTPException(status_code=404, detail="payment not found")
+    if payment["status"] != "PENDING" or not payment.get("payment_url"):
+        raise HTTPException(status_code=409, detail="payment cannot be started")
+    return RedirectResponse(payment["payment_url"], status_code=303)
+
+
+@router.api_route(
+    f"{API_PREFIX}/payments/{{payment_id}}/callback",
+    methods=["GET", "POST"],
+    response_model=None,
+)
+async def callback(
+    payment_id: str, request: Request
+) -> RedirectResponse | JSONResponse:
+    payment = await store(request).get(payment_id)
+    if not payment:
+        return JSONResponse({"detail": "payment not found"}, status_code=404)
+    if payment["status"] == "SUCCESS":
+        return RedirectResponse(
+            append_result_url(payment["callback_url"], payment_id, "success"),
+            status_code=303,
+        )
+
+    form = await request.form() if request.method == "POST" else request.query_params
+    settings = configuration(request)
+    state = await verify_callback(payment, settings, dict(form))
+    if state == "INVALID":
+        return JSONResponse({"detail": "invalid payment callback"}, status_code=400)
+    if state == "VERIFYING":
+        return JSONResponse(
+            {"status": "verifying", "payment_id": payment_id}, status_code=202
+        )
+    updates = {"status": state, "updated_at": utcnow()}
+    if state == "SUCCESS":
+        updates["provider_reference"] = str(form["paymentRefId"])
+        updates["verified_at"] = utcnow()
+    await store(request).update(payment_id, updates)
+    return RedirectResponse(
+        append_result_url(payment["callback_url"], payment_id, state.lower()),
+        status_code=303,
+    )
