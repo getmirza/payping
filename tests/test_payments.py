@@ -32,6 +32,15 @@ class FakeStore:
         self.payments[payment["uid"]] = payment.copy()
         return True
 
+    async def retry_failed(self, uid: str, updated_at: Any) -> bool:
+        payment = self.payments[uid]
+        if payment["status"] != "FAILED":
+            return False
+        payment.update({"status": "CREATING", "updated_at": updated_at})
+        payment.pop("failure_code", None)
+        payment.pop("failure_message", None)
+        return True
+
     async def update(self, uid: str, values: dict[str, Any]) -> None:
         self.payments[uid].update(values)
 
@@ -185,6 +194,105 @@ def test_ambiguous_provider_error_cannot_create_duplicate_payment(monkeypatch) -
     assert first.status_code == 502
     assert retry.status_code == 409
     assert len(provider_requests) == 1
+
+
+def test_definitive_provider_rejection_can_be_retried(monkeypatch) -> None:
+    store = FakeStore()
+    provider_requests: list[httpx.Request] = []
+    real_async_client = httpx.AsyncClient
+
+    def provider_response(request: httpx.Request) -> httpx.Response:
+        provider_requests.append(request)
+        if len(provider_requests) == 1:
+            return httpx.Response(
+                400,
+                json={
+                    "metaData": {
+                        "code": 102,
+                        "errors": [{"message": "No active gateway"}],
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"paymentCode": "pay-code-retry", "url": "https://payping.example/retry"},
+        )
+
+    monkeypatch.setattr(
+        service.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_async_client(
+            transport=httpx.MockTransport(provider_response), **kwargs
+        ),
+    )
+
+    async def factory(uri: str, database_name: str) -> tuple[FakeStore, FakeClient]:
+        del uri, database_name
+        return store, FakeClient()
+
+    app = create_app(replace(settings, access_token="provider-token"), factory)
+    headers = {"Idempotency-Key": "retryable-payment-1"}
+    payload = {"amount": 5000, "callback_url": "https://shop.example/paid"}
+    with TestClient(app) as client:
+        rejected = client.post("/api/payping/v1/payments", headers=headers, json=payload)
+        failed_payment = next(iter(store.payments.values())).copy()
+        retried = client.post("/api/payping/v1/payments", headers=headers, json=payload)
+
+    assert rejected.status_code == 503
+    assert rejected.json()["detail"]["code"] == "payping_gateway_not_active"
+    assert failed_payment["status"] == "FAILED"
+    assert failed_payment["failure_code"] == "102"
+    assert retried.status_code == 201
+    assert retried.json()["uid"] == failed_payment["uid"]
+    assert retried.json()["status"] == "PENDING"
+    assert len(provider_requests) == 2
+    assert len({request.read() for request in provider_requests}) == 1
+
+
+def test_definitive_provider_rejection_reports_inactive_gateway(monkeypatch) -> None:
+    store = FakeStore()
+    real_async_client = httpx.AsyncClient
+
+    def provider_response(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            400,
+            json={
+                "metaData": {
+                    "code": 102,
+                    "errors": [{"message": "No active gateway"}],
+                }
+            },
+        )
+
+    monkeypatch.setattr(
+        service.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_async_client(
+            transport=httpx.MockTransport(provider_response), **kwargs
+        ),
+    )
+
+    async def factory(uri: str, database_name: str) -> tuple[FakeStore, FakeClient]:
+        del uri, database_name
+        return store, FakeClient()
+
+    app = create_app(replace(settings, access_token="provider-token"), factory)
+    with TestClient(app) as client:
+        result = client.post(
+            "/api/payping/v1/payments",
+            headers={"Idempotency-Key": "inactive-gateway-1"},
+            json={"amount": 5000, "callback_url": "https://shop.example/paid"},
+        )
+
+    assert result.status_code == 503
+    assert result.json()["detail"] == {
+        "code": "payping_gateway_not_active",
+        "message": "درگاه پی‌پینگ برای پذیرنده فعال نیست. فعال‌سازی را از پنل پی‌پینگ پیگیری کنید.",
+    }
+    payment = next(iter(store.payments.values()))
+    assert payment["status"] == "FAILED"
+    assert payment["failure_code"] == "102"
 
 
 def test_legacy_sqlite_payments_import_once_without_replacing_mongo_records(

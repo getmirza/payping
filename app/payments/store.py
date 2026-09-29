@@ -76,6 +76,16 @@ class PaymentStore:
     async def update(self, uid: str, values: dict[str, Any]) -> None:
         await self.collection.update_one({"uid": uid}, {"$set": values})
 
+    async def retry_failed(self, uid: str, updated_at: datetime) -> bool:
+        result = await self.collection.update_one(
+            {"uid": uid, "status": "FAILED"},
+            {
+                "$set": {"status": "CREATING", "updated_at": updated_at},
+                "$unset": {"failure_code": "", "failure_message": ""},
+            },
+        )
+        return result.modified_count == 1
+
 
 async def create_store(
     mongo_uri: str, database_name: str

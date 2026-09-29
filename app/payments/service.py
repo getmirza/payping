@@ -1,3 +1,4 @@
+import logging
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -44,12 +45,39 @@ def matches_request(payment: dict[str, Any], payload: PaymentInput) -> bool:
     )
 
 
+def provider_error(response: httpx.Response) -> tuple[str | None, str]:
+    try:
+        payload = response.json()
+    except ValueError:
+        return None, "PayPing rejected payment creation"
+    if not isinstance(payload, dict):
+        return None, "PayPing rejected payment creation"
+
+    metadata = payload.get("metaData") or payload.get("metadata") or {}
+    if not isinstance(metadata, dict):
+        metadata = {}
+    code = metadata.get("code") or payload.get("code")
+    errors = metadata.get("errors") or payload.get("errors") or []
+    message = "PayPing rejected payment creation"
+    first_error = (
+        next((item for item in errors if isinstance(item, dict)), None)
+        if isinstance(errors, list)
+        else None
+    )
+    if first_error:
+        message = str(first_error.get("message") or message)
+    elif payload.get("title"):
+        message = str(payload["title"])
+    return (str(code) if code is not None else None), message[:300]
+
+
 async def create_payment(
     store: PaymentStore,
     settings: Settings,
     payload: PaymentInput,
     idempotency_key: str,
 ) -> dict[str, Any]:
+    payment: dict[str, Any] | None = None
     previous = await store.get_by_idempotency_key(idempotency_key)
     if previous:
         if not matches_request(previous, payload):
@@ -58,39 +86,52 @@ async def create_payment(
             )
         if previous["status"] == "PENDING":
             return previous
-        raise HTTPException(
-            status_code=409, detail="payment creation is already in progress"
-        )
-
-    payment_id = str(uuid.uuid4())
-    now = utcnow()
-    payment = {
-        "uid": payment_id,
-        "idempotency_key": idempotency_key,
-        "amount": payload.amount,
-        "callback_url": str(payload.callback_url),
-        "description": payload.description,
-        "payer_identity": payload.payer_identity,
-        "payer_name": payload.payer_name,
-        "provider_payment_code": None,
-        "payment_url": None,
-        "provider_reference": None,
-        "status": "CREATING",
-        "verified_at": None,
-        "created_at": now,
-        "updated_at": now,
-    }
-    if not await store.reserve(payment):
-        previous = await store.get_by_idempotency_key(idempotency_key)
-        if (
-            previous
-            and matches_request(previous, payload)
-            and previous["status"] == "PENDING"
+        if previous["status"] == "FAILED" and await store.retry_failed(
+            previous["uid"], utcnow()
         ):
-            return previous
-        raise HTTPException(
-            status_code=409, detail="payment creation is already in progress"
-        )
+            payment = previous
+            payment["status"] = "CREATING"
+        else:
+            latest = await store.get_by_idempotency_key(idempotency_key)
+            if latest and latest["status"] == "PENDING":
+                return latest
+            raise HTTPException(
+                status_code=409, detail="payment creation is already in progress"
+            )
+
+    if payment is None:
+        payment_id = str(uuid.uuid4())
+        now = utcnow()
+        payment = {
+            "uid": payment_id,
+            "idempotency_key": idempotency_key,
+            "amount": payload.amount,
+            "callback_url": str(payload.callback_url),
+            "description": payload.description,
+            "payer_identity": payload.payer_identity,
+            "payer_name": payload.payer_name,
+            "provider_payment_code": None,
+            "payment_url": None,
+            "provider_reference": None,
+            "status": "CREATING",
+            "verified_at": None,
+            "created_at": now,
+            "updated_at": now,
+        }
+        if not await store.reserve(payment):
+            previous = await store.get_by_idempotency_key(idempotency_key)
+            if (
+                previous
+                and matches_request(previous, payload)
+                and previous["status"] == "PENDING"
+            ):
+                return previous
+            raise HTTPException(
+                status_code=409, detail="payment creation is already in progress"
+            )
+        payment_id = payment["uid"]
+    else:
+        payment_id = payment["uid"]
 
     provider_payload = {
         "amount": payload.amount,
@@ -110,6 +151,40 @@ async def create_payment(
             )
             response.raise_for_status()
             provider = response.json()
+    except httpx.HTTPStatusError as error:
+        status_code = error.response.status_code
+        if 400 <= status_code < 500 and status_code not in {408, 409}:
+            failure_code, failure_message = provider_error(error.response)
+            await store.update(
+                payment_id,
+                {
+                    "status": "FAILED",
+                    "failure_code": failure_code,
+                    "failure_message": failure_message,
+                    "updated_at": utcnow(),
+                },
+            )
+            logging.warning(
+                "PayPing rejected payment creation status=%s code=%s message=%s",
+                status_code,
+                failure_code,
+                failure_message,
+            )
+            if failure_code == "102":
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "code": "payping_gateway_not_active",
+                        "message": "درگاه پی‌پینگ برای پذیرنده فعال نیست. فعال‌سازی را از پنل پی‌پینگ پیگیری کنید.",
+                    },
+                ) from error
+        else:
+            await store.update(
+                payment_id, {"status": "CREATION_UNKNOWN", "updated_at": utcnow()}
+            )
+        raise HTTPException(
+            status_code=502, detail="PayPing did not create payment"
+        ) from error
     except (httpx.HTTPError, ValueError) as error:
         await store.update(
             payment_id, {"status": "CREATION_UNKNOWN", "updated_at": utcnow()}
