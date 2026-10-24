@@ -401,7 +401,16 @@ async def record_success(
     updated = await store.transition(
         payment["uid"],
         ["PENDING", "FAILED"],
-        {"status": "SUCCESS", "provider_reference": reference, "verified_at": utcnow()},
+        {
+            "status": "SUCCESS",
+            "provider_reference": reference,
+            "verified_at": utcnow(),
+            # A genuine verify settles it: clear any earlier review flag (a
+            # forged or stale callback must not block a real payment).
+            "review_required": False,
+            "failure_code": None,
+            "failure_reason": None,
+        },
         transition_entry(
             payment["status"], "SUCCESS", source=source, reason="verified"
         ),

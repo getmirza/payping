@@ -272,3 +272,26 @@ def test_verify_5xx_is_retried_not_reviewed(provider: dict) -> None:
     with _client(store) as client:
         reconciled = client.post("/api/payping/v1/payments/pay-1/reconcile").json()
     assert reconciled["review_required"] is False
+
+
+def test_genuine_verify_clears_an_earlier_review_flag(provider: dict) -> None:
+    """A forged callback (bogus reference) must not block the real payment."""
+    store = FakeStore()
+    store.payments["pay-1"] = _payment()
+
+    def verify(request: httpx.Request) -> httpx.Response:
+        if json.loads(request.content)["paymentRefId"] == 666:
+            return httpx.Response(400, json={"metaData": {"code": "bad_ref"}})
+        return httpx.Response(200, json={"amount": 1250})
+
+    provider["handler"] = verify
+    with _client(store) as client:
+        client.get(_callback(ref="666"), follow_redirects=False)
+        assert store.payments["pay-1"]["review_required"] is True
+        response = client.get(_callback(ref="9001"), follow_redirects=False)
+        status = client.get("/api/payping/v1/payments/pay-1").json()
+
+    assert "payment_status=success" in response.headers["location"]
+    assert status["status"] == "SUCCESS"
+    assert status["review_required"] is False
+    assert status["failure_code"] is None
