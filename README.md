@@ -41,3 +41,18 @@ uv run --extra dev pytest -q
 
 PayPing's current v3 flow is defined in its official OpenAPI specification:
 https://docs.payping.ir/
+
+## Payment outcomes and reconciliation
+
+A callback whose `status` is not `1` records the payment `FAILED`. A paid
+callback is verified with PayPing; if verify fails (timeout, 5xx), the
+callback's `paymentRefId` is stored as `callback_reference` and the payment
+stays `PENDING`. Every outcome redirects the payer back to Shop.
+
+`POST /api/payping/v1/payments/{payment_id}/reconcile` (internal only) retries
+verify with the stored reference. PayPing v3 cannot verify a payment without
+the callback's reference, so a payment with no callback after
+`PAYPING_PAYMENT_EXPIRY_MINUTES` (default 120) is recorded as expired: the bank
+returns unverified payments to the payer. A late verified callback still
+replaces a recorded failure. Each status change appends an audit entry to the
+payment's `transitions`.
