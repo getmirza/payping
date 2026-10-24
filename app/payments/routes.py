@@ -6,11 +6,13 @@ from pymongo.errors import PyMongoError
 
 from app.payments.schemas import PaymentInput
 from app.payments.service import (
+    REVIEW,
     append_result_url,
     check_callback,
     create_payment,
     reconcile_payment,
     record_failure,
+    record_review,
     record_success,
     response,
     utcnow,
@@ -121,7 +123,8 @@ async def callback(
         )
     else:
         reference = str(form["paymentRefId"])
-        if await verify_reference(payment, settings, reference) == "SUCCESS":
+        verdict = await verify_reference(payment, settings, reference)
+        if verdict == "SUCCESS":
             payment = await record_success(
                 payments, payment, reference, source="callback"
             )
@@ -131,6 +134,10 @@ async def callback(
             await payments.update(
                 payment_id, {"callback_reference": reference, "updated_at": utcnow()}
             )
+            if verdict.startswith(REVIEW):
+                payment = await record_review(
+                    payments, payment, verdict, source="callback"
+                )
     # Every outcome returns the payer to Shop, which shows the purchase state.
     return RedirectResponse(
         append_result_url(

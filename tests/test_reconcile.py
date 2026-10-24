@@ -230,3 +230,45 @@ def test_concurrent_transitions_on_real_mongo_apply_once() -> None:
     results, stored = asyncio.run(scenario())
     assert sum(result is not None for result in results) == 1
     assert len(stored["transitions"]) == 1
+
+
+def test_rejected_verify_flags_review_immediately(provider: dict) -> None:
+    """E.g. "already verified": PayPing cannot confirm the amount, so a human looks."""
+    store = FakeStore()
+    store.payments["pay-1"] = _payment()
+    provider["handler"] = lambda request: httpx.Response(
+        409, json={"metaData": {"code": "15", "errors": [{"message": "verified"}]}}
+    )
+    with _client(store) as client:
+        response = client.get(_callback(), follow_redirects=False)
+        status = client.get("/api/payping/v1/payments/pay-1").json()
+        provider["requests"].clear()
+        reconciled = client.post("/api/payping/v1/payments/pay-1/reconcile").json()
+
+    assert response.status_code == 303
+    assert status["status"] == "PENDING"
+    assert status["review_required"] is True
+    assert status["failure_code"] == "15"
+    assert store.payments["pay-1"]["callback_reference"] == "9001"
+    assert reconciled["review_required"] is True
+    assert provider["requests"] == []  # not retried: needs a human
+
+
+def test_reconcile_amount_mismatch_flags_review(provider: dict) -> None:
+    store = FakeStore()
+    store.payments["pay-1"] = _payment(callback_reference="9001")
+    provider["handler"] = lambda request: httpx.Response(200, json={"amount": 10})
+    with _client(store) as client:
+        reconciled = client.post("/api/payping/v1/payments/pay-1/reconcile").json()
+    assert reconciled["status"] == "PENDING"
+    assert reconciled["review_required"] is True
+    assert reconciled["failure_code"] == "amount_mismatch"
+
+
+def test_verify_5xx_is_retried_not_reviewed(provider: dict) -> None:
+    store = FakeStore()
+    store.payments["pay-1"] = _payment(callback_reference="9001")
+    provider["handler"] = lambda request: httpx.Response(503)
+    with _client(store) as client:
+        reconciled = client.post("/api/payping/v1/payments/pay-1/reconcile").json()
+    assert reconciled["review_required"] is False
