@@ -1,6 +1,6 @@
 import logging
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
@@ -11,6 +11,12 @@ from pydantic import ValidationError
 from app.payments.schemas import PaymentInput, PaymentVerification
 from app.payments.store import PaymentStore
 from app.settings import Settings
+from app.tracing import get_trace_id
+
+logger = logging.getLogger(__name__)
+
+# verify_reference verdict prefix: PayPing refused verify; a human must look.
+REVIEW = "REVIEW"
 
 
 def utcnow() -> datetime:
@@ -218,6 +224,7 @@ async def create_payment(
     return payment
 
 
+
 def response(payment: dict[str, Any]) -> dict[str, Any]:
     return {
         "uid": payment["uid"],
@@ -227,14 +234,20 @@ def response(payment: dict[str, Any]) -> dict[str, Any]:
         "payment_url": payment["payment_url"],
         "provider_reference": payment.get("provider_reference"),
         "verified_at": payment.get("verified_at"),
+        "failure_code": payment.get("failure_code"),
+        "failure_reason": payment.get("failure_reason"),
+        "created_at": payment.get("created_at"),
+        "review_required": bool(payment.get("review_required")),
     }
 
 
-async def verify_callback(
-    payment: dict[str, Any],
-    settings: Settings,
-    request_payload: dict[str, Any],
-) -> str:
+def check_callback(payment: dict[str, Any], request_payload: dict[str, Any]) -> str:
+    """
+    Classify a PayPing callback before any provider call.
+
+    Returns ``INVALID`` (not this payment), ``FAILED`` (PayPing says the payer
+    did not pay) or ``PAID`` (PayPing says paid; still needs verify).
+    """
     if str(request_payload.get("paymentCode", "")) != payment[
         "provider_payment_code"
     ] or (
@@ -247,12 +260,22 @@ async def verify_callback(
     if request_payload.get("paymentRefId") is None:
         return "INVALID"
     try:
-        reference = int(str(request_payload["paymentRefId"]))
+        int(str(request_payload["paymentRefId"]))
+    except ValueError:
+        return "INVALID"
+    return "PAID"
+
+
+async def verify_reference(
+    payment: dict[str, Any], settings: Settings, reference: str
+) -> str:
+    """Verify a paid PayPing payment. Returns ``SUCCESS`` or ``VERIFYING``."""
+    try:
         async with httpx.AsyncClient(timeout=20) as client:
             result = await client.post(
                 f"{settings.api_base_url}/v3/pay/verify",
                 json={
-                    "paymentRefId": reference,
+                    "paymentRefId": int(reference),
                     "paymentCode": payment["provider_payment_code"],
                     "amount": payment["amount"],
                 },
@@ -262,6 +285,228 @@ async def verify_callback(
                 return "VERIFYING"
             result.raise_for_status()
             verified = PaymentVerification.model_validate(result.json())
-    except (ValueError, httpx.HTTPError, ValidationError):
+    except httpx.HTTPStatusError as error:
+        status_code = error.response.status_code
+        if 400 <= status_code < 500 and status_code not in {408, 429}:
+            # PayPing refused verify after a paid callback (already verified,
+            # wrong amount, expired, ...). PayPing v3 offers no status lookup
+            # to confirm the amount of an already verified payment, so a
+            # human must look now; retrying cannot settle it.
+            code, message = provider_error(error.response)
+            logger.error(
+                "PayPing verify rejected payment=%s status=%s code=%s message=%s",
+                payment["uid"],
+                status_code,
+                code,
+                message,
+            )
+            return f"{REVIEW}:{code or status_code}"
+        logger.warning(
+            "PayPing verify failed payment=%s status=%s", payment["uid"], status_code
+        )
         return "VERIFYING"
-    return "SUCCESS" if verified.amount == payment["amount"] else "VERIFYING"
+    except (ValueError, httpx.HTTPError, ValidationError) as error:
+        logger.warning(
+            "PayPing verify failed payment=%s error_type=%s",
+            payment["uid"],
+            type(error).__name__,
+        )
+        return "VERIFYING"
+    if verified.amount != payment["amount"]:
+        logger.error(
+            "PayPing amount mismatch payment=%s expected=%s reported=%s",
+            payment["uid"],
+            payment["amount"],
+            verified.amount,
+        )
+        return f"{REVIEW}:amount_mismatch"
+    return "SUCCESS"
+
+
+async def record_review(
+    store: PaymentStore, payment: dict[str, Any], verdict: str, *, source: str
+) -> dict[str, Any]:
+    """Keep the payment open but mark it for a human (Shop flags it at once)."""
+    code = verdict.split(":", 1)[1] if ":" in verdict else None
+    updated = await store.transition(
+        payment["uid"],
+        ["PENDING"],
+        {
+            "review_required": True,
+            "failure_code": code,
+            "failure_reason": "verify_rejected",
+        },
+        transition_entry(
+            payment["status"],
+            payment["status"],
+            source=source,
+            reason="verify_rejected",
+            gateway_code=code,
+        ),
+    )
+    return updated or await store.get(payment["uid"]) or payment
+
+
+async def verify_callback(
+    payment: dict[str, Any],
+    settings: Settings,
+    request_payload: dict[str, Any],
+) -> str:
+    state = check_callback(payment, request_payload)
+    if state != "PAID":
+        return state
+    return await verify_reference(
+        payment, settings, str(request_payload["paymentRefId"])
+    )
+
+
+def _as_aware(value: object) -> datetime | None:
+    if not isinstance(value, datetime):
+        return None
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+def is_expired(payment: dict[str, Any], settings: Settings, now: datetime) -> bool:
+    """True once the payment is older than the configured validity window."""
+    created_at = _as_aware(payment.get("created_at"))
+    if created_at is None:
+        return False
+    return now - created_at > timedelta(minutes=settings.payment_expiry_minutes)
+
+
+def transition_entry(
+    previous: str,
+    new: str,
+    *,
+    source: str,
+    reason: str | None = None,
+    gateway_code: str | None = None,
+) -> dict[str, Any]:
+    """Audit record appended to ``transitions`` for every status change."""
+    return {
+        "from": previous,
+        "to": new,
+        "reason": reason,
+        "gateway_code": gateway_code,
+        "source": source,
+        "trace_id": get_trace_id(),
+        "at": utcnow(),
+    }
+
+
+async def record_success(
+    store: PaymentStore, payment: dict[str, Any], reference: str, *, source: str
+) -> dict[str, Any]:
+    """Mark a verified payment SUCCESS once (also after a recorded failure)."""
+    updated = await store.transition(
+        payment["uid"],
+        ["PENDING", "FAILED"],
+        {
+            "status": "SUCCESS",
+            "provider_reference": reference,
+            "verified_at": utcnow(),
+            # A genuine verify settles it: clear any earlier review flag (a
+            # forged or stale callback must not block a real payment).
+            "review_required": False,
+            "failure_code": None,
+            "failure_reason": None,
+        },
+        transition_entry(
+            payment["status"], "SUCCESS", source=source, reason="verified"
+        ),
+    )
+    if updated is not None:
+        logger.info(
+            "PayPing payment transition payment=%s from=%s to=SUCCESS source=%s",
+            payment["uid"],
+            payment["status"],
+            source,
+        )
+        return updated
+    return await store.get(payment["uid"]) or payment
+
+
+async def record_failure(
+    store: PaymentStore,
+    payment: dict[str, Any],
+    *,
+    reason: str,
+    gateway_code: str | None,
+    source: str,
+    from_statuses: tuple[str, ...] = ("PENDING",),
+) -> dict[str, Any]:
+    """Mark an open payment FAILED once; never replaces SUCCESS."""
+    updated = await store.transition(
+        payment["uid"],
+        list(from_statuses),
+        {"status": "FAILED", "failure_code": gateway_code, "failure_reason": reason},
+        transition_entry(
+            payment["status"],
+            "FAILED",
+            source=source,
+            reason=reason,
+            gateway_code=gateway_code,
+        ),
+    )
+    if updated is not None:
+        logger.info(
+            "PayPing payment transition payment=%s from=%s to=FAILED reason=%s "
+            "gateway_code=%s source=%s",
+            payment["uid"],
+            payment["status"],
+            reason,
+            gateway_code,
+            source,
+        )
+        return updated
+    return await store.get(payment["uid"]) or payment
+
+
+async def reconcile_payment(
+    store: PaymentStore, settings: Settings, payment: dict[str, Any]
+) -> dict[str, Any]:
+    """
+    Settle a payment whose callback did not finish it.
+
+    PayPing v3 verifies only with the ``paymentRefId`` sent in the callback.
+    When the callback arrived but verify failed, that reference was stored and
+    verify is retried here. Without a callback there is nothing to verify; an
+    unverified payment is returned to the payer by the bank, so after the
+    validity window the payment is recorded as expired.
+    """
+    status = payment["status"]
+    if status in {"SUCCESS", "FAILED"}:
+        return payment
+    now = utcnow()
+    if status in {"CREATING", "CREATION_UNKNOWN"}:
+        if not is_expired(payment, settings, now):
+            return payment
+        return await record_failure(
+            store,
+            payment,
+            reason="creation_failed",
+            gateway_code=None,
+            source="reconciler",
+            from_statuses=("CREATING", "CREATION_UNKNOWN"),
+        )
+    if payment.get("review_required"):
+        return payment
+    reference = payment.get("callback_reference")
+    if reference:
+        verdict = await verify_reference(payment, settings, str(reference))
+        if verdict == "SUCCESS":
+            return await record_success(
+                store, payment, str(reference), source="reconciler"
+            )
+        if verdict.startswith(REVIEW):
+            return await record_review(store, payment, verdict, source="reconciler")
+        return payment
+    if is_expired(payment, settings, now):
+        return await record_failure(
+            store,
+            payment,
+            reason="expired",
+            gateway_code="no_callback",
+            source="reconciler",
+        )
+    return payment

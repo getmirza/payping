@@ -6,11 +6,17 @@ from pymongo.errors import PyMongoError
 
 from app.payments.schemas import PaymentInput
 from app.payments.service import (
+    REVIEW,
     append_result_url,
+    check_callback,
     create_payment,
+    reconcile_payment,
+    record_failure,
+    record_review,
+    record_success,
     response,
     utcnow,
-    verify_callback,
+    verify_reference,
 )
 from app.payments.store import PaymentStore
 from app.settings import Settings
@@ -99,21 +105,57 @@ async def callback(
             status_code=303,
         )
 
-    form = await request.form() if request.method == "POST" else request.query_params
+    form = dict(
+        await request.form() if request.method == "POST" else request.query_params
+    )
     settings = configuration(request)
-    state = await verify_callback(payment, settings, dict(form))
+    payments = store(request)
+    state = check_callback(payment, form)
     if state == "INVALID":
         return JSONResponse({"detail": "invalid payment callback"}, status_code=400)
-    if state == "VERIFYING":
-        return JSONResponse(
-            {"status": "verifying", "payment_id": payment_id}, status_code=202
+    if state == "FAILED":
+        payment = await record_failure(
+            payments,
+            payment,
+            reason="payer_cancelled_or_failed",
+            gateway_code=str(form.get("status", "")) or None,
+            source="callback",
         )
-    updates = {"status": state, "updated_at": utcnow()}
-    if state == "SUCCESS":
-        updates["provider_reference"] = str(form["paymentRefId"])
-        updates["verified_at"] = utcnow()
-    await store(request).update(payment_id, updates)
+    else:
+        reference = str(form["paymentRefId"])
+        verdict = await verify_reference(payment, settings, reference)
+        if verdict == "SUCCESS":
+            payment = await record_success(
+                payments, payment, reference, source="callback"
+            )
+        elif payment["status"] == "PENDING":
+            # Keep the reference so the reconciler can retry verify later;
+            # PayPing offers no way to verify without it.
+            await payments.update(
+                payment_id, {"callback_reference": reference, "updated_at": utcnow()}
+            )
+            if verdict.startswith(REVIEW):
+                payment = await record_review(
+                    payments, payment, verdict, source="callback"
+                )
+    # Every outcome returns the payer to Shop, which shows the purchase state.
     return RedirectResponse(
-        append_result_url(payment["callback_url"], payment_id, state.lower()),
+        append_result_url(
+            payment["callback_url"], payment_id, str(payment["status"]).lower()
+        ),
         status_code=303,
     )
+
+
+@router.post(f"{API_PREFIX}/payments/{{payment_id}}/reconcile")
+async def reconcile(payment_id: str, request: Request) -> dict[str, Any]:
+    """
+    Settle an open payment (internal only: Traefik routes just start/callback).
+
+    Called by Shop's payment reconciler; safe to repeat and to race the callback.
+    """
+    payment = await store(request).get(payment_id)
+    if not payment:
+        raise HTTPException(status_code=404, detail="payment not found")
+    payment = await reconcile_payment(store(request), configuration(request), payment)
+    return response(payment)
